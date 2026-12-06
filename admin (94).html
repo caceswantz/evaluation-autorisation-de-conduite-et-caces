@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin — Évaluations WANTZ</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+<script src="config.js"></script>
+<script src="commun.js"></script>
+</head>
+<body>
+<div class="barre"><div class="titre">Admin — Évaluations WANTZ <small id="version"></small></div><button id="deco" class="cache">Se déconnecter</button></div>
+
+<section id="vue-login" class="connexion cache">
+  <div class="carte"><h2>Connexion administrateur</h2>
+    <p class="discret">Même e-mail et même mot de passe que l'admin du planning.</p>
+    <div class="pile">
+      <label class="champ">E-mail<input type="email" id="l-mail" autocomplete="username"></label>
+      <label class="champ">Mot de passe<input type="password" id="l-mdp" autocomplete="current-password"></label>
+      <button class="principal" id="l-ok">Se connecter</button>
+    </div></div>
+</section>
+
+<section id="vue-app" class="cache">
+  <nav class="onglets" id="onglets">
+    <button data-onglet="tests" class="actif">🧩 Tests <span class="pastille cache" id="nb-attente"></span></button>
+    <button data-onglet="formateurs">👥 Formateurs</button>
+    <button data-onglet="evaluations">📂 Évaluations</button>
+    <button data-onglet="importer">⬆ Importer un test</button>
+  </nav>
+  <main id="contenu"></main>
+</section>
+
+<script>
+// =====================================================================
+//  PAGE ADMINISTRATEUR
+// =====================================================================
+EV.$('#version').textContent = EV.VERSION;
+let ONGLET = 'tests', EDITEUR = null, EDITION = null, TESTS = [];
+const Z = () => EV.$('#contenu');
+const ok = ({ data, error }) => { if (error) throw new Error(error.message); return data; };
+const maintenant = () => new Date().toISOString();
+// Mise à jour d'UNE ligne, avec contrôle : si la base n'a rien enregistré, on le dit clairement
+async function majUne(table, valeurs, id) {
+  const { data, error } = await EV.db.from(table).update(valeurs).eq('id', id).select('id');
+  if (error) throw new Error(error.message);
+  if (!data || !data.length) throw new Error('La base n\'a rien enregistré (droit refusé). Prévenez Claude avec une capture.');
+}
+
+// ---------------- Connexion ----------------
+async function verifierSession() {
+  const { data } = await EV.db.auth.getSession();
+  if (data && data.session) { EV.$('#vue-login').classList.add('cache'); EV.$('#vue-app').classList.remove('cache'); EV.$('#deco').classList.remove('cache'); afficher('tests'); }
+  else { EV.$('#vue-login').classList.remove('cache'); EV.$('#vue-app').classList.add('cache'); EV.$('#deco').classList.add('cache'); }
+}
+EV.$('#l-ok').onclick = async () => {
+  const { error } = await EV.db.auth.signInWithPassword({ email: EV.$('#l-mail').value.trim(), password: EV.$('#l-mdp').value });
+  if (error) return EV.toast('Connexion refusée : e-mail ou mot de passe incorrect.', 'err');
+  verifierSession();
+};
+EV.$('#l-mdp').addEventListener('keydown', e => { if (e.key === 'Enter') EV.$('#l-ok').click(); });
+EV.$('#deco').onclick = async () => { await EV.db.auth.signOut(); verifierSession(); };
+
+// ---------------- Onglets ----------------
+EV.$('#onglets').onclick = e => { const b = e.target.closest('[data-onglet]'); if (b) afficher(b.dataset.onglet); };
+function afficher(o) {
+  if (EDITEUR && !confirm('Quitter l\'édition du test sans enregistrer ?')) return;
+  EDITEUR = null; EDITION = null; ONGLET = o;
+  EV.$$('#onglets button').forEach(b => b.classList.toggle('actif', b.dataset.onglet === o));
+  Z().onclick = null; Z().onchange = null;
+  ({ tests: vueTests, formateurs: vueFormateurs, evaluations: vueEvaluations, importer: vueImporter })[o]();
+  window.scrollTo(0, 0);
+}
+function majPastille() {
+  const n = TESTS.filter(t => t.en_attente).length, p = EV.$('#nb-attente');
+  p.textContent = n; p.classList.toggle('cache', !n);
+}
+
+// =====================================================================
+//  TESTS
+// =====================================================================
+function statut(t) {
+  if (!t.contenu_valide) return '<span class="etiq att">⏳ À valider (jamais validé)</span>';
+  return t.en_attente ? '<span class="etiq ok">✔ Validé</span><span class="etiq att">⏳ Modifications à valider</span>' : '<span class="etiq ok">✔ Validé</span>';
+}
+async function vueTests() {
+  Z().innerHTML = '<div class="vide">Chargement…</div>';
+  try { TESTS = ok(await EV.db.from('ev_tests').select('*').order('type').order('famille').order('nom')); }
+  catch (e) { EV.erreur(e); Z().innerHTML = '<div class="carte vide">Impossible de charger les tests. Le script installation.sql a-t-il été exécuté ?</div>'; return; }
+  majPastille();
+  const attente = TESTS.filter(t => t.en_attente), autres = TESTS.filter(t => !t.en_attente);
+  const ligne = t => `<div class="item"><div class="infos"><div class="nom">${EV.esc(t.nom)} ${t.type === 'caces' ? '<span class="etiq caces">CACES®</span>' : ''}</div>
+      <div class="discret">${EV.esc(EV.libelleTest(t))} · ${EV.fmt(EV.totalPoints(EV.normaliser(t.contenu, t.type)))} pts · créé par ${EV.esc(t.createur_nom)}</div><div>${statut(t)}</div></div>
+      <div class="rangee">
+        ${t.en_attente ? `<button class="principal" data-valider="${t.id}">✔ Valider</button>` : ''}
+        <button class="btn" data-mod="${t.id}">✎ Ouvrir / modifier</button>
+        <button class="btn" data-dup="${t.id}" data-vers="${t.type === 'caces' ? 'autorisation' : 'caces'}">⧉ Copier en ${t.type === 'caces' ? 'autorisation' : 'CACES'}</button>
+        <button class="btn" data-exp="${t.id}" title="Télécharger une sauvegarde de ce test">⬇</button>
+        <button class="danger" data-sup="${t.id}" title="Supprimer">🗑</button></div></div>`;
+  Z().innerHTML = `<div class="rangee" style="justify-content:space-between"><h2>Tests</h2><button class="principal" id="nouveau">+ Nouveau test</button></div>
+    ${attente.length ? `<div class="groupe-titre">⏳ En attente de votre validation (${attente.length})</div><div class="liste">${attente.map(ligne).join('')}</div>` : ''}
+    <div class="groupe-titre">Tous les tests validés</div>
+    <div class="liste">${autres.length ? autres.map(ligne).join('') : '<div class="carte vide">Aucun test pour l\'instant.</div>'}</div>`;
+  EV.$('#nouveau').onclick = () => ouvrirEditeur(null, { nom: '', type: 'autorisation', famille: '', categorie: '', contenu: EV.nouveauContenu('autorisation') }, true);
+  Z().onclick = async e => {
+    const b = e.target.closest('button'); if (!b) return;
+    const id = b.dataset.valider || b.dataset.mod || b.dataset.dup || b.dataset.exp || b.dataset.sup; if (!id) return;
+    const t = TESTS.find(x => x.id === id);
+    try {
+      if (b.dataset.valider) { await valider(t); }
+      else if (b.dataset.mod) ouvrirEditeur(t.id, t, false);
+      else if (b.dataset.dup) {
+        const vers = b.dataset.vers;
+        ouvrirEditeur(null, { nom: EV.nomCopie(t.nom, vers), type: vers, famille: t.famille, categorie: t.categorie, contenu: EV.convertir(t.contenu, vers) }, false);
+        EV.toast(vers === 'caces' ? 'Copie en CACES : complétez les fautes, puis enregistrez.' : 'Copie en autorisation : vérifiez, puis enregistrez.');
+      }
+      else if (b.dataset.exp) exporter(t);
+      else if (b.dataset.sup) {
+        if (!confirm(`Supprimer définitivement le test « ${t.nom} » ?\n\nLes évaluations déjà faites restent dans l'historique (avec leur PDF).`)) return;
+        ok(await EV.db.from('ev_tests').delete().eq('id', t.id)); EV.toast('Test supprimé.'); vueTests();
+      }
+    } catch (er) { EV.erreur(er); }
+  };
+}
+async function valider(t) {
+  await majUne('ev_tests', { contenu_valide: t.contenu, en_attente: false, valide_le: maintenant() }, t.id);
+  EV.toast('Test validé ✔ — disponible pour les formateurs.'); vueTests();
+}
+function exporter(t) {
+  const data = { format: 'ev-test', version: 1, nom: t.nom, type: t.type, famille: t.famille, categorie: t.categorie, contenu: t.contenu };
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+  a.download = (t.nom.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^A-Za-z0-9 _.-]/g, '').trim() || 'test') + '.json';
+  document.body.appendChild(a); a.click(); a.remove();
+}
+function ouvrirEditeur(id, test, typeModifiable) {
+  const avant = id ? JSON.stringify({ n: test.nom, f: test.famille, c: test.categorie, x: EV.normaliser(test.contenu, test.type) }) : null;
+  EDITION = { id, test };
+  Z().onclick = null;
+  const bandeau = id && test.en_attente ? `<div class="carte" style="border:2px solid #92400e"><b>⏳ Ce test a des modifications en attente</b> (par ${EV.esc(test.createur_nom)}).
+      Vous voyez ici sa dernière version. <br>« Valider tel quel » la met à disposition des formateurs. Vous pouvez aussi la corriger puis enregistrer.</div>` : '';
+  Z().innerHTML = `<div class="rangee" style="justify-content:space-between"><h2>${id ? 'Modifier le test' : 'Nouveau test'}</h2>
+      <button class="secondaire" id="ed-fermer">← Retour à la liste</button></div>
+    ${bandeau}
+    ${id && test.createur_id ? '<p class="discret">Test créé par ' + EV.esc(test.createur_nom) + '. Vos modifications s\'appliquent tout de suite ; le créateur verra « Modifié par l\'administrateur » (jamais sur les bilans).</p>' : ''}
+    <div id="ed"></div>
+    <div class="bas-eval"><span>${id && test.en_attente ? '<button class="secondaire" id="ed-valider">✔ Valider tel quel</button>' : ''}</span>
+      <button class="principal" id="ed-ok">💾 Enregistrer (appliqué tout de suite)</button></div>`;
+  EDITEUR = EV.Editeur(EV.$('#ed'), { test, typeModifiable, peutCaces: true });
+  EV.$('#ed-fermer').onclick = () => { if (!confirm('Quitter sans enregistrer ?')) return; EDITEUR = null; vueTests(); };
+  if (EV.$('#ed-valider')) EV.$('#ed-valider').onclick = async () => { try { EDITEUR = null; await valider(test); } catch (e) { EV.erreur(e); } };
+  EV.$('#ed-ok').onclick = async () => {
+    const pb = EDITEUR.problemes();
+    if (pb.length) { alert('À corriger avant d\'enregistrer :\n\n• ' + pb.slice(0, 12).join('\n• ') + (pb.length > 12 ? '\n…' : '')); return; }
+    const t = EDITEUR.lire(), m = maintenant();
+    try {
+      if (!id) {
+        ok(await EV.db.from('ev_tests').insert({ nom: t.nom, type: t.type, famille: t.famille || null, categorie: t.categorie || null, createur_nom: 'Administrateur',
+          contenu: t.contenu, contenu_valide: t.contenu, en_attente: false, valide_le: m, modifie_le: m }));
+      } else {
+        const apres = JSON.stringify({ n: t.nom, f: t.famille, c: t.categorie, x: t.contenu });
+        const change = apres !== avant;
+        const maj = { nom: t.nom, famille: t.famille || null, categorie: t.categorie || null, contenu: t.contenu, contenu_valide: t.contenu,
+          en_attente: false, valide_le: m, modifie_le: m };
+        if (change && test.createur_id) maj.modifie_par_admin = true;
+        await majUne('ev_tests', maj, id);
+      }
+      EDITEUR = null; EV.toast('Test enregistré et disponible ✔'); vueTests();
+    } catch (e) { EV.erreur(e); }
+  };
+}
+
+// =====================================================================
+//  FORMATEURS
+// =====================================================================
+async function vueFormateurs() {
+  Z().innerHTML = '<div class="vide">Chargement…</div>';
+  let liste;
+  try { liste = ok(await EV.db.from('ev_formateurs').select('*').order('nom').order('prenom')); } catch (e) { EV.erreur(e); return; }
+  Z().innerHTML = `<h2>Formateurs</h2>
+    <div class="carte"><h3>Ajouter un formateur</h3><div class="ligne-champs">
+      <label class="champ">Nom<input type="text" id="n-nom"></label><label class="champ">Prénom<input type="text" id="n-prenom"></label>
+      <button class="principal" id="n-ok">+ Ajouter</button></div>
+      <p class="discret">Le formateur choisit lui-même son code à 4 chiffres à sa première connexion. Vous pouvez le voir, le modifier ou le vider (pour qu'il en recrée un).</p></div>
+    <div class="carte defile"><table class="tab"><thead><tr><th>Nom</th><th>Prénom</th><th>Code</th><th>Actif</th><th>Créateur de tests</th><th>Droit CACES®</th><th>Entreprise</th><th></th></tr></thead>
+    <tbody>${liste.map(f => `<tr data-id="${f.id}">
+      <td><input type="text" data-k="nom" value="${EV.esc(f.nom)}"></td><td><input type="text" data-k="prenom" value="${EV.esc(f.prenom)}"></td>
+      <td><input type="text" data-k="code" value="${EV.esc(f.code || '')}" maxlength="4" inputmode="numeric" placeholder="aucun" style="width:80px"></td>
+      <td><input type="checkbox" data-k="actif" ${f.actif ? 'checked' : ''}></td>
+      <td><input type="checkbox" data-k="est_createur" ${f.est_createur ? 'checked' : ''}></td>
+      <td><input type="checkbox" data-k="droit_caces" ${f.droit_caces ? 'checked' : ''} title="Créer des tests CACES et copier une autorisation en CACES"></td>
+      <td><input type="text" data-k="entreprise" value="${EV.esc(f.entreprise)}"></td>
+      <td class="rangee"><span class="etat-save discret" data-etat></span><button class="mini danger" data-del title="Supprimer">🗑</button></td></tr>`).join('')
+      || '<tr><td colspan="8" class="vide">Aucun formateur.</td></tr>'}</tbody></table>
+    <p class="discret">💾 Chaque modification est <b>enregistrée automatiquement</b> (cases : dès qu'on touche ; textes : en sortant de la case). « ✔ » apparaît au bout de la ligne.</p>
+    <p class="discret">« Droit CACES® » : réservé par défaut à vous seul. Coché, le formateur peut créer des tests CACES et copier une autorisation en CACES.</p></div>`;
+  EV.$('#n-ok').onclick = async () => {
+    const nom = EV.$('#n-nom').value.trim().toUpperCase(), prenom = EV.$('#n-prenom').value.trim();
+    if (!nom) return EV.toast('Nom obligatoire.', 'err');
+    try { ok(await EV.db.from('ev_formateurs').insert({ nom, prenom })); EV.toast('Formateur ajouté ✔'); vueFormateurs(); } catch (e) { EV.erreur(e); }
+  };
+  // Enregistrement automatique d'une ligne dès qu'une case change
+  Z().onchange = async e => {
+    const i = e.target; if (!i.dataset || !i.dataset.k) return;
+    const tr = i.closest('tr'), id = tr.dataset.id, etat = EV.$('[data-etat]', tr);
+    const v = {}; EV.$$('[data-k]', tr).forEach(x => v[x.dataset.k] = x.type === 'checkbox' ? x.checked : x.value.trim());
+    if (v.code && !/^\d{4}$/.test(v.code)) { EV.toast('Le code doit faire 4 chiffres (ou être vide). Non enregistré.', 'err'); etat.textContent = '✖'; return; }
+    if (!v.nom) { EV.toast('Nom obligatoire. Non enregistré.', 'err'); etat.textContent = '✖'; return; }
+    v.code = v.code || null; v.nom = v.nom.toUpperCase();
+    etat.textContent = '…';
+    try { await majUne('ev_formateurs', v, id); etat.textContent = '✔'; EV.toast('Enregistré ✔'); }
+    catch (er) { etat.textContent = '✖'; EV.erreur(er); }
+  };
+  Z().onclick = async e => {
+    const b = e.target.closest('button'); if (!b) return; const tr = b.closest('tr'); if (!tr) return;
+    const id = tr.dataset.id;
+    try {
+      if (b.hasAttribute('data-del')) {
+        if (!confirm('Supprimer ce formateur ?\n\nSes évaluations restent dans l\'historique. Ses tests restent aussi (sans créateur).\nPour simplement l\'empêcher de se connecter, décochez plutôt « Actif ».')) return;
+        ok(await EV.db.from('ev_formateurs').delete().eq('id', id)); EV.toast('Formateur supprimé.'); vueFormateurs();
+      }
+    } catch (er) { EV.erreur(er); }
+  };
+}
+
+// =====================================================================
+//  ÉVALUATIONS (toutes)
+// =====================================================================
+async function vueEvaluations() {
+  Z().innerHTML = '<div class="vide">Chargement…</div>';
+  let liste;
+  try { liste = ok(await EV.db.from('ev_evaluations').select('*').order('cree_le', { ascending: false }).limit(2000)); } catch (e) { EV.erreur(e); return; }
+  const formateurs = [...new Set(liste.map(e => e.formateur_nom).filter(Boolean))].sort();
+  Z().innerHTML = `<h2>Toutes les évaluations <span class="discret">(${liste.length})</span></h2>
+    <div class="ligne-champs" style="margin-bottom:12px"><input type="text" id="filtre" placeholder="🔍 Stagiaire, entreprise, test…" style="flex:1">
+      <select id="f-form" style="max-width:260px;min-height:44px;border-radius:8px;border:1px solid #d1d5db;padding:8px"><option value="">Tous les formateurs</option>${formateurs.map(f => `<option>${EV.esc(f)}</option>`).join('')}</select></div>
+    <div class="liste" id="liste-e">${liste.length ? liste.map((e, i) => `<div class="item" data-txt="${EV.esc((e.stagiaire_nom + ' ' + e.stagiaire_prenom + ' ' + e.stagiaire_entreprise + ' ' + e.test_nom).toLowerCase())}" data-form="${EV.esc(e.formateur_nom || '')}">
+      <div class="infos"><div class="nom">${EV.esc(e.stagiaire_nom.toUpperCase())} ${EV.esc(e.stagiaire_prenom)} <span class="etiq ${e.reussi ? 'ok' : 'ko'}">${e.reussi ? 'Réussi' : 'Non réussi'}</span></div>
+      <div class="discret">${EV.dateFr(e.date_test)} · ${EV.esc(e.test_nom)} · ${EV.fmt(+e.total)} / ${EV.fmt(+e.total_max)} · par ${EV.esc(e.formateur_nom || '—')}${e.stagiaire_entreprise ? ' · ' + EV.esc(e.stagiaire_entreprise) : ''}</div></div>
+      <div class="rangee"><button class="btn" data-pdf="${i}">📄 PDF</button><button class="danger" data-del="${i}" title="Supprimer">🗑</button></div></div>`).join('')
+      : '<div class="carte vide">Aucune évaluation.</div>'}</div>`;
+  const filtrer = () => { const q = EV.$('#filtre').value.toLowerCase(), f = EV.$('#f-form').value;
+    EV.$$('#liste-e .item').forEach(x => x.classList.toggle('cache', !(x.dataset.txt.includes(q) && (!f || x.dataset.form === f)))); };
+  EV.$('#filtre').oninput = filtrer; EV.$('#f-form').onchange = filtrer;
+  Z().onclick = async e => {
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.pdf) EV.actionsPDF(liste[+b.dataset.pdf]);
+    if (b.dataset.del) { const ev = liste[+b.dataset.del];
+      if (!confirm(`Supprimer définitivement l'évaluation de ${ev.stagiaire_nom} ${ev.stagiaire_prenom} (${EV.dateFr(ev.date_test)}) ?`)) return;
+      try { ok(await EV.db.from('ev_evaluations').delete().eq('id', ev.id)); EV.toast('Évaluation supprimée.'); vueEvaluations(); } catch (er) { EV.erreur(er); } }
+  };
+}
+
+// =====================================================================
+//  IMPORTER
+// =====================================================================
+function vueImporter() {
+  Z().innerHTML = `<h2>Importer un test</h2>
+    <div class="carte"><p>Choisissez le fichier <b>.json</b> que Claude vous a préparé (ou une sauvegarde téléchargée avec ⬇).</p>
+      <input type="file" id="fichier" accept=".json,application/json" style="min-height:48px">
+      <div id="apercu" style="margin-top:14px"></div></div>`;
+  let aImporter = [];
+  EV.$('#fichier').onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    try {
+      let data = JSON.parse(await f.text());
+      if (!Array.isArray(data)) data = [data];
+      aImporter = data.map(d => {
+        if (!d || !d.contenu || !d.nom || !['autorisation', 'caces'].includes(d.type)) throw new Error('Ce fichier n\'est pas un test valide.');
+        const contenu = EV.normaliser(d.contenu, d.type);
+        const pb = EV.verifierContenu(contenu, d.nom);
+        return { nom: String(d.nom).trim(), type: d.type, famille: d.famille || null, categorie: d.categorie || null, contenu, pb };
+      });
+      EV.$('#apercu').innerHTML = aImporter.map(t => `<div class="item" style="display:block"><div class="nom">${EV.esc(t.nom)}</div>
+          <div class="discret">${EV.esc(EV.libelleTest(t))} · ${t.contenu.themes.length} thèmes · ${t.contenu.themes.reduce((s, th) => s + th.exercices.length, 0)} exercices · <b>${EV.fmt(EV.totalPoints(t.contenu))} points</b> · seuil ${EV.fmt(t.contenu.seuil)} %</div>
+          ${t.pb.length ? `<div class="etiq ko">${t.pb.length} problème(s) : ${EV.esc(t.pb.slice(0, 3).join(' / '))}</div>` : '<span class="etiq ok">✔ Contrôle OK</span>'}</div>`).join('')
+        + `<p class="discret">Le test arrive « en attente » : ouvrez-le pour le vérifier, puis cliquez sur « Valider ».</p>
+           <button class="principal" id="imp-ok">⬆ Importer ${aImporter.length > 1 ? 'ces ' + aImporter.length + ' tests' : 'ce test'}</button>`;
+      EV.$('#imp-ok').onclick = async () => {
+        try {
+          for (const t of aImporter) ok(await EV.db.from('ev_tests').insert({ nom: t.nom, type: t.type, famille: t.famille, categorie: t.categorie,
+            createur_nom: 'Administrateur (import)', contenu: t.contenu, en_attente: true }));
+          EV.toast('Import terminé ✔ — à valider dans l\'onglet Tests.'); afficher('tests');
+        } catch (er) { EV.erreur(er); }
+      };
+    } catch (er) { EV.$('#apercu').innerHTML = ''; EV.toast('Fichier illisible : ' + er.message, 'err'); }
+  };
+}
+
+verifierSession();
+</script>
+</body>
+</html>
