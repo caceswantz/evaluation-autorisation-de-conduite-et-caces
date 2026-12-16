@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Test théorique — WANTZ</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="config.js"></script>
+<script src="commun.js"></script>
+<script src="theorie.js"></script>
+<style>
+  body.tel { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  body.tel main { padding: 10px; padding-bottom: 0; }
+  .tel-haut { display: flex; justify-content: space-between; align-items: center; padding: 6px 12px; background: var(--prim); color: #fff; font-size: .85em; }
+  .tel-nom { font-size: 1.3em; font-weight: 800; }
+  .tel-noms { display: grid; gap: 8px; }
+  .tel-noms button { padding: 16px; font-size: 1.15em; text-align: left; border: 2px solid var(--bord); border-radius: 12px; background: #fff; }
+  .tel-centre { text-align: center; padding: 30px 16px; }
+  .tel-centre .gros { font-size: 3em; }
+  .tel-reseau { position: sticky; top: 0; z-index: 30; background: #111827; color: #fff; padding: 10px 12px; font-weight: 700; text-align: center; }
+  .filigrane { position: fixed; inset: 0; pointer-events: none; z-index: 50; opacity: .07; background-repeat: repeat; }
+  body.tel .qcm-texte { font-size: 1.15em; }
+  body.tel .qcm-rep { font-size: 1.05em; padding: 14px; }
+  body.tel .qcm-pied { margin: 12px -10px 0; padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); }
+  body.tel .qcm-nav button { padding: 10px 8px; }
+  body.tel .qcm-fin { padding: 24px 12px; }
+  .tel-themes { display: grid; gap: 8px; margin: 14px 0; text-align: left; }
+  .tel-theme { border: 1px solid var(--bord); border-radius: 10px; padding: 8px 12px; }
+  .tel-theme.ko { border: 3px solid #111827; background: #e5e7eb; }
+  .tel-theme-nom { font-weight: 700; }
+  .tel-theme-ligne { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
+  .tel-theme.ko .tel-theme-etat { font-weight: 800; }
+</style>
+</head>
+<body class="tel">
+<div class="tel-haut"><span>Évaluations WANTZ</span><small id="version"></small></div>
+<div id="reseau" class="tel-reseau cache">📵 Connexion perdue — vos réponses sont gardées sur ce téléphone. Le chrono est arrêté.</div>
+<main id="contenu"><div class="vide">Chargement…</div></main>
+<div id="filigrane" class="filigrane cache"></div>
+<script>
+// =====================================================================
+//  PAGE DU CANDIDAT SUR TÉLÉPHONE (ouverte par le QR code de la séance)
+//  Les bonnes réponses ne sont jamais envoyées au téléphone : la note est calculée par Supabase.
+// =====================================================================
+EV.$('#version').textContent = EV.VERSION;
+const JETON = new URLSearchParams(location.search).get('s') || '';
+const APPAREIL = (() => { let a = null; try { a = localStorage.getItem('ev_tel_appareil'); } catch (e) { }
+  if (!a || a.length < 16) { a = EV.uid() + EV.uid() + EV.uid(); try { localStorage.setItem('ev_tel_appareil', a); } catch (e) { } } return a; })();
+const CLE = 'ev_tel_' + JETON;
+let LOC = (() => { try { return JSON.parse(localStorage.getItem(CLE) || 'null') || {}; } catch (e) { return {}; } })();
+LOC.reponses = LOC.reponses || {}; LOC.idx = LOC.idx || 0;
+const garder = () => { try { localStorage.setItem(CLE, JSON.stringify(LOC)); } catch (e) { } };
+const Z = () => EV.$('#contenu');
+let INFO = null, ETAT = null, QS = null, ECRAN = '', enLigne = true, boucleT = null, horlogeT = null, envoiT = null, dernier = { ecoule: 0, t: Date.now() }, envoiEnCours = false;
+
+const rpc = (nom, p) => EV.rpc(nom, Object.assign({ p_jeton: JETON }, p || {}));
+const reseauKO = e => !navigator.onLine || /fetch|network|réseau|load failed|timeout/i.test(String(e && e.message || e));
+function reseau(ok) { enLigne = ok; EV.$('#reseau').classList.toggle('cache', ok); }
+const mmss = ms => { ms = Math.max(0, ms); const m = Math.floor(ms / 60000), s = Math.floor(ms % 60000 / 1000); return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0'); };
+document.addEventListener('contextmenu', e => e.preventDefault());
+
+function message(icone, titre, texte) {
+  ECRAN = 'message'; Z().onclick = null;
+  Z().innerHTML = `<div class="carte tel-centre"><div class="gros">${icone}</div><h2>${titre}</h2>${texte ? '<p>' + texte + '</p>' : ''}</div>`;
+}
+async function fin() {
+  clearInterval(boucleT); clearInterval(horlogeT); LOC.fini = true; garder();
+  EV.$('#filigrane').classList.add('cache');
+  if (!LOC.resultat) { message('✔', 'Test terminé', 'Calcul du résultat…');
+    for (let i = 0; i < 3 && !LOC.resultat; i++) { try { LOC.resultat = await EV.rpc('ev_tel_resultat', { p_jeton: JETON, p_appareil: APPAREIL }); garder(); } catch (e) { await new Promise(r => setTimeout(r, 1500)); } } }
+  if (LOC.resultat) resultat(LOC.resultat); else message('✔', 'Test terminé', 'Rendez-vous auprès du testeur.');
+}
+// Bilan affiché au candidat : même présentation que sur tablette (note, %, verdict, thèmes)
+function resultat(r) {
+  ECRAN = 'message'; Z().onclick = null;
+  const pct = x => r.max ? Math.round(x / r.max * 1000) / 10 : 0, totOk = r.max > 0 && r.total * 100 >= r.max * r.seuil;
+  const th = r.themes.map(t => Object.assign({ pourcent: t.max ? Math.round(t.obtenu / t.max * 1000) / 10 : 0 }, t));
+  Z().innerHTML = `<div class="carte qcm-fin"><div style="font-size:2.2em">✔</div><h2>Test terminé</h2>
+      ${r.temps_depasse ? '<p><b>Le temps est écoulé.</b> Les questions sans réponse comptent 0 point.</p>' : ''}
+      <div class="qcm-total">${EV.fmt(r.total)} / ${EV.fmt(r.max)}</div>
+      <div class="qcm-pct">${EV.fmt(pct(r.total))} % de bonnes réponses (minimum ${EV.fmt(r.seuil)} %)</div>
+      <div class="qcm-verdict ${r.reussi ? '' : 'ko'}">${r.reussi ? '✔ RÉUSSI' : '✖ NON RÉUSSI'}</div>
+      ${r.reussi ? '' : `<p class="qcm-motif">${!totOk ? `Moins de ${EV.fmt(r.seuil)} % au total.` : ''}${th.some(t => !t.ok) ? `${!totOk ? '<br>' : ''}${th.filter(t => !t.ok).length} thème${th.filter(t => !t.ok).length > 1 ? 's' : ''} insuffisant${th.filter(t => !t.ok).length > 1 ? 's' : ''} (✖ ci-dessous).` : ''}</p>`}
+      <div class="tel-themes">${th.map(t => `<div class="tel-theme ${t.ok ? '' : 'ko'}">
+        <div class="tel-theme-nom">${EV.esc(t.nom)}</div>
+        <div class="tel-theme-ligne"><span><b>${t.obtenu} / ${t.max}</b> · ${EV.fmt(t.pourcent)} %${t.seuil > 0 ? ` <span class="discret">(min. ${EV.fmt(t.seuil)} %)</span>` : ''}</span>
+          <span class="tel-theme-etat">${t.seuil <= 0 ? '' : t.ok ? '✔' : '✖ INSUFFISANT'}</span></div></div>`).join('')}</div>
+      <p>Merci <b>${EV.esc(r.prenom || '')}</b>. Rendez-vous auprès du testeur.</p></div>`;
+  window.scrollTo(0, 0);
+}
+
+// ---------- 1. Ouverture : choix du nom ----------
+async function ouvrir() {
+  if (!JETON) return message('⚠', 'Lien incomplet', 'Scannez à nouveau le QR code affiché par le formateur.');
+  ETAT = null; QS = null; ECRAN = ''; clearInterval(horlogeT);
+  try { INFO = await EV.rpc('ev_tel_ouvrir', { p_jeton: JETON, p_appareil: APPAREIL }); INFO.nb = INFO.nb_questions; reseau(true); }
+  catch (e) { if (reseauKO(e)) { reseau(false); setTimeout(ouvrir, 4000); return; } return message('⚠', 'Problème', EV.esc(e.message)); }
+  if (INFO.ferme) return LOC.commence ? fin() : message('⏹', 'Séance fermée', 'Cette séance est terminée. Demandez au formateur.');
+  if (INFO.moi) return demarrerBoucle();
+  if (LOC.commence) { LOC = { reponses: LOC.reponses, idx: 0 }; garder(); }   // nom libéré : on rechoisit, les réponses restent en ligne
+  vueNoms();
+}
+function vueNoms() {
+  ECRAN = 'noms';
+  Z().innerHTML = `<h2>${EV.esc(INFO.test_nom)}</h2><div class="carte"><h3>Touchez votre nom</h3>
+    ${INFO.noms.length ? `<div class="tel-noms">${INFO.noms.map(n => `<button data-n="${n.id}"><b>${EV.esc(n.nom)}</b> ${EV.esc(n.prenom)}</button>`).join('')}</div>`
+      : '<p class="discret">Aucun nom disponible.</p>'}
+    <p class="discret">Votre nom n'est pas dans la liste ? Prévenez le formateur, puis touchez « Actualiser ».</p>
+    <button class="btn large" data-a="maj">🔄 Actualiser la liste</button></div>`;
+  Z().onclick = async e => {
+    if (e.target.closest('[data-a="maj"]')) return ouvrir();
+    const b = e.target.closest('[data-n]'); if (!b) return;
+    const n = INFO.noms.find(x => x.id === b.dataset.n);
+    if (!confirm(`Vous êtes bien ${n.nom} ${n.prenom} ?`)) return;
+    try { await EV.rpc('ev_tel_choisir', { p_jeton: JETON, p_appareil: APPAREIL, p_cand: n.id }); LOC.commence = false; garder(); demarrerBoucle(); }
+    catch (er) { EV.erreur(er); ouvrir(); }
+  };
+}
+
+// ---------- 2. Échange régulier avec Supabase ----------
+function demarrerBoucle() { clearInterval(boucleT); synchro(); boucleT = setInterval(synchro, 4000); }
+async function synchro(terminer = false) {
+  if (envoiEnCours && !terminer) return; envoiEnCours = true;
+  try {
+    const encours = ETAT && ETAT.statut === 'en_cours';
+    const r = await rpc('ev_tel_sync', { p_appareil: APPAREIL, p_reponses: encours ? LOC.reponses : null, p_visible: document.visibilityState === 'visible', p_terminer: !!terminer });
+    reseau(true); ETAT = r; dernier = { ecoule: r.ecoule_ms, t: Date.now() };
+    filigrane(r.nom + ' ' + r.prenom);
+    if (r.statut === 'fini') { fin(); return r; }
+    if (r.statut === 'notice' && ECRAN !== 'notice') vueNotice();
+    else if (r.statut === 'pret' && ECRAN !== 'attente') vueAttente();
+    else if (r.statut === 'en_cours' && ECRAN !== 'qcm') await commencer();
+    return r;
+  } catch (e) {
+    if (reseauKO(e)) { reseau(false); return null; }
+    clearInterval(boucleT); ouvrir(); return null;   // séance fermée ou nom libéré par le formateur
+  } finally { envoiEnCours = false; }
+}
+document.addEventListener('visibilitychange', () => { if (ETAT && ECRAN !== 'message') synchro(); });
+window.addEventListener('online', () => { if (ETAT) synchro(); });
+function filigrane(nom) {
+  const f = EV.$('#filigrane'); if (f.dataset.nom === nom) return; f.dataset.nom = nom;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="260" height="150"><text x="10" y="90" transform="rotate(-25 130 75)" font-family="Arial" font-size="20" font-weight="700">${EV.esc(nom)}</text></svg>`;
+  f.style.backgroundImage = `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+}
+
+// ---------- 3. Notice, puis attente du lancement ----------
+function vueNotice() {
+  ECRAN = 'notice';
+  Z().innerHTML = `<div class="tel-nom">${EV.esc(ETAT.nom)} ${EV.esc(ETAT.prenom)}</div>` + EV.noticeHTML(INFO, { telephone: true, nom: INFO.test_nom });
+  EV.activerNotice(Z());
+  Z().onclick = async e => { const b = e.target.closest('[data-pret]'); if (!b) return; b.disabled = true;
+    try { await rpc('ev_tel_pret', { p_appareil: APPAREIL }); await synchro(); } catch (er) { b.disabled = false; EV.erreur(er); } };
+  window.scrollTo(0, 0);
+}
+function vueAttente() {
+  ECRAN = 'attente'; Z().onclick = null;
+  Z().innerHTML = `<div class="carte tel-centre"><div class="gros">✔</div><h2>Vous êtes prêt</h2><p class="tel-nom">${EV.esc(ETAT.nom)} ${EV.esc(ETAT.prenom)}</p>
+    <p>Le formateur va lancer le test pour tout le monde.<br>La première question s'affichera toute seule.</p></div>`;
+}
+
+// ---------- 4. Les questions ----------
+async function commencer() {
+  if (!QS) { const d = await rpc('ev_tel_questions', { p_appareil: APPAREIL });
+    QS = d.questions; LOC.reponses = Object.assign({}, d.reponses || {}, LOC.reponses); }
+  LOC.commence = true; garder();
+  EV.$('#filigrane').classList.remove('cache');
+  ECRAN = 'qcm'; vueQCM();
+  clearInterval(horlogeT); horlogeT = setInterval(horloge, 1000); horloge();
+}
+const restant = () => { if (!ETAT || ETAT.limite_ms == null) return null;
+  const extra = enLigne && document.visibilityState === 'visible' ? Math.min(Date.now() - dernier.t, 8000) : 0;
+  return ETAT.limite_ms - dernier.ecoule - extra; };
+function horloge() {
+  const r = restant(), z = EV.$('#qcm-chrono'); if (r == null) return;
+  if (z) { z.textContent = r > 0 ? '⏱ ' + mmss(r) : '⏱ Temps écoulé'; z.classList.toggle('alerte', r < 5 * 60000); }
+  if (r <= 0 && ETAT.bloquant && enLigne) synchro();
+}
+function envoyerBientot() { clearTimeout(envoiT); envoiT = setTimeout(() => synchro(), 400); }
+function vueQCM() {
+  const n = QS.length; LOC.idx = Math.min(Math.max(LOC.idx || 0, 0), n - 1);
+  const q = QS[LOC.idx], rep = LOC.reponses, nbRep = QS.filter(x => Number.isInteger(rep[x.id])).length;
+  const vf = q.choix.length === 2 && q.choix[0] === 'Vrai' && q.choix[1] === 'Faux', ci = q.choix_images || [];
+  Z().innerHTML = `<div class="qcm-haut"><div class="qcm-qui"><b>${EV.esc(ETAT.nom)} ${EV.esc(ETAT.prenom)}</b></div>
+      ${ETAT.limite_ms != null && ETAT.visible_chrono ? '<div class="qcm-chrono" id="qcm-chrono">⏱ --:--</div>' : ''}
+      <div class="qcm-prog">Question <b>${LOC.idx + 1}</b> / ${n}<div class="discret">${nbRep} répondue${nbRep > 1 ? 's' : ''}</div></div></div>
+    <div class="qcm-barre"><div style="width:${Math.round(nbRep / n * 100)}%"></div></div>
+    <div class="carte qcm-question"><div class="qcm-num">Question ${LOC.idx + 1}</div>
+      ${q.image ? `<div class="qcm-image"><img src="${EV.esc(q.image)}" alt="" data-zoom="${EV.esc(q.image)}" draggable="false"><div class="discret">Touchez l'image pour l'agrandir</div></div>` : ''}
+      <div class="qcm-texte">${EV.esc(q.texte)}</div>
+      <div class="qcm-choix ${vf ? 'vf' : ''}">${q.choix.map((x, i) => `<button class="qcm-rep ${rep[q.id] === i ? 'choisie' : ''}" data-rep="${i}">
+        ${vf ? '' : `<span class="lettre">${String.fromCharCode(65 + i)}</span>`}${ci[i] ? `<img class="qcm-img-rep" src="${EV.esc(ci[i])}" alt="" draggable="false">` : ''}<span>${EV.esc(x)}</span>${rep[q.id] === i ? '<span class="coche">✔</span>' : ''}</button>`).join('')}</div></div>
+    <div id="qcm-grille" class="carte ${LOC.grille ? '' : 'cache'}"><div class="discret" style="margin-bottom:8px">Touchez un numéro. <span class="pastille-ex sans-rep">12</span> = sans réponse, <span class="pastille-ex repondu">12</span> = répondue.</div>
+      <div class="qcm-grille">${QS.map((x, i) => `<button data-go="${i}" class="${Number.isInteger(rep[x.id]) ? 'repondu' : 'sans-rep'} ${i === LOC.idx ? 'courante' : ''}">${i + 1}</button>`).join('')}</div></div>
+    <div class="qcm-pied"><div class="qcm-nav"><button class="btn" data-nav="prec" ${LOC.idx ? '' : 'disabled'}>◀ Préc.</button>
+      <button class="btn" data-nav="grille">▦ Toutes</button>
+      <button class="principal" data-nav="suiv" ${LOC.idx < n - 1 ? '' : 'disabled'}>Suivante ▶</button>
+      <button class="principal qcm-terminer" data-nav="terminer">✔ Terminer le test</button></div></div>`;
+  horloge();
+  Z().onclick = async e => {
+    const z = e.target.closest('img[data-zoom]'); if (z) { EV.agrandirImage(z.dataset.zoom); return; }
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.rep != null) { rep[q.id] = +b.dataset.rep; garder(); vueQCM(); envoyerBientot(); return; }
+    if (b.dataset.go != null) { LOC.idx = +b.dataset.go; garder(); vueQCM(); window.scrollTo(0, 0); return; }
+    const a = b.dataset.nav;
+    if (a === 'prec') LOC.idx--; else if (a === 'suiv') LOC.idx++; else if (a === 'grille') LOC.grille = !LOC.grille;
+    else if (a === 'terminer') {
+      const sans = n - nbRep;
+      if (!confirm(sans ? `Attention : ${sans} question${sans > 1 ? 's' : ''} sans réponse (comptée${sans > 1 ? 's' : ''} 0).\n\nTerminer quand même le test ?` : 'Terminer le test ? Vous ne pourrez plus modifier vos réponses.')) return;
+      b.disabled = true; const r = await synchro(true);
+      if (!r) { b.disabled = false; EV.toast('Pas de connexion : réessayez dans un instant. Vos réponses sont gardées.', 'err'); }
+      return;
+    }
+    garder(); vueQCM(); window.scrollTo(0, 0);
+  };
+}
+
+if (LOC.fini) fin(); else ouvrir();
+</script>
+</body>
+</html>
